@@ -276,6 +276,80 @@ class Logger:
                 msg = "Error: log config '%s' not found"
                 raise RuntimeError(msg % cfg.logconfig)
 
+        # capture_output with a log config but no --error-log file: the
+        # dup2 above never ran (errorlog == "-"), so point stdout/stderr
+        # at the file the log config gave gunicorn.error, if any (#3209)
+        self._capture_output_from_logconfig()
+
+    def _capture_output_from_logconfig(self):
+        cfg = self.cfg
+        if not cfg.capture_output or cfg.errorlog != "-":
+            return
+        if not (cfg.logconfig_dict or cfg.logconfig_json or cfg.logconfig):
+            return
+
+        fileno = self._error_log_file_fileno()
+        if fileno is None:
+            self.error_log.warning(
+                "capture_output is enabled, but the log configuration "
+                "gives gunicorn.error no file handler to capture "
+                "stdout/stderr into; they will not be captured"
+            )
+            return
+
+        for stream in sys.stdout, sys.stderr:
+            stream.flush()
+        # never dup2 a standard stream onto itself
+        if fileno != sys.stdout.fileno():
+            os.dup2(fileno, sys.stdout.fileno())
+        if fileno != sys.stderr.fileno():
+            os.dup2(fileno, sys.stderr.fileno())
+        # drop a capture file from an earlier setup that is no longer
+        # the target (e.g. a delay=True handler has since opened)
+        if self.logfile is not None:
+            try:
+                stale = self.logfile.fileno() != fileno
+            except ValueError:
+                stale = True
+            if stale:
+                self.logfile.close()
+                self.logfile = None
+
+    def _error_log_file_fileno(self):
+        # first file-backed handler on gunicorn.error, following
+        # propagation to ancestors (e.g. a root file handler)
+        log = self.error_log
+        while log is not None:
+            for handler in log.handlers:
+                stream = getattr(handler, "stream", None)
+                if stream is None and isinstance(
+                        handler, logging.FileHandler):
+                    # delay=True: not opened until first emit, so open
+                    # the same file ourselves for the dup2
+                    try:
+                        stream = open(handler.baseFilename, 'a+')
+                    except OSError:
+                        continue
+                    previous, self.logfile = self.logfile, stream
+                    if previous is not None and previous is not stream:
+                        previous.close()
+                if stream is None:
+                    continue
+                try:
+                    fileno = stream.fileno()
+                except (AttributeError, OSError, ValueError):
+                    continue
+                # a handler writing to stdout/stderr itself is not a
+                # capture target: dup2 would be a no-op or merge the
+                # streams the user configured separately
+                if fileno in (sys.stdout.fileno(), sys.stderr.fileno()):
+                    continue
+                return fileno
+            if not log.propagate:
+                break
+            log = log.parent
+        return None
+
     def critical(self, msg, *args, **kwargs):
         self.error_log.critical(msg, *args, **kwargs)
 
@@ -418,6 +492,9 @@ class Logger:
                             handler.stream = handler._open()
                     finally:
                         handler.release()
+        # the handlers above may have reopened onto a new file (log
+        # rotation); re-point captured stdout/stderr at the new stream
+        self._capture_output_from_logconfig()
 
     def close_on_exec(self):
         for log in loggers():
