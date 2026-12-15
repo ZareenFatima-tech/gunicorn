@@ -5,6 +5,8 @@
 import datetime
 import logging
 import logging.handlers
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -195,3 +197,142 @@ def test_setup_twice_does_not_stack_syslog_handlers():
         for log in (logger.error_log, logger.access_log):
             for handler in list(log.handlers):
                 log.removeHandler(handler)
+
+
+_CAPTURE_CHILD = '''
+import sys
+
+from gunicorn.config import Config
+from gunicorn.glogging import Logger
+
+cfg = Config()
+cfg.set('capture_output', True)
+__SETUP__
+logger = Logger(cfg)
+print('STDOUT-MARKER', flush=True)
+print('STDERR-MARKER', file=sys.stderr, flush=True)
+logger.error('LOGGER-MARKER')
+'''
+
+
+def _run_capture_child(setup):
+    script = _CAPTURE_CHILD.replace('__SETUP__', setup)
+    result = subprocess.run(
+        [sys.executable, '-c', script],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+def _assert_markers_in_file(path, result):
+    contents = path.read_text()
+    for marker in ('STDOUT-MARKER', 'STDERR-MARKER', 'LOGGER-MARKER'):
+        assert marker in contents
+        assert marker not in result.stdout
+        assert marker not in result.stderr
+
+
+def test_capture_output_logconfig_dict_file_handler(tmp_path):
+    """capture_output dup2s stdout/stderr onto a logconfig_dict file (#3209)."""
+    path = tmp_path / 'capture.log'
+    config = {
+        'version': 1,
+        'disable_existing_loggers': False,
+        'formatters': {'fmt': {'format': '%(message)s'}},
+        'handlers': {
+            'error_file': {
+                'class': 'logging.handlers.RotatingFileHandler',
+                'filename': str(path),
+                'formatter': 'fmt',
+            },
+        },
+        'loggers': {
+            'gunicorn.error': {
+                'handlers': ['error_file'],
+                'level': 'INFO',
+                'propagate': False,
+            },
+        },
+    }
+    result = _run_capture_child(f"cfg.set('logconfig_dict', {config!r})")
+    _assert_markers_in_file(path, result)
+
+
+def test_capture_output_logconfig_file_handler(tmp_path):
+    """capture_output dup2s stdout/stderr onto a logconfig ini file (#3209)."""
+    path = tmp_path / 'capture.log'
+    config_path = tmp_path / 'logging.ini'
+    config_path.write_text(f'''
+[loggers]
+keys=root,gunicorn.error
+
+[handlers]
+keys=error_file
+
+[formatters]
+keys=fmt
+
+[logger_root]
+level=WARNING
+handlers=
+
+[logger_gunicorn.error]
+level=INFO
+handlers=error_file
+qualname=gunicorn.error
+propagate=0
+
+[handler_error_file]
+class=logging.handlers.RotatingFileHandler
+level=INFO
+formatter=fmt
+args=('{path}',)
+
+[formatter_fmt]
+format=%(message)s
+''')
+    result = _run_capture_child(f"cfg.set('logconfig', {str(config_path)!r})")
+    _assert_markers_in_file(path, result)
+
+
+def test_capture_output_errorlog_file(tmp_path):
+    """capture_output with an --error-log file keeps working as before."""
+    path = tmp_path / 'capture.log'
+    result = _run_capture_child(f"cfg.set('errorlog', {str(path)!r})")
+    _assert_markers_in_file(path, result)
+
+
+def test_capture_output_errorlog_dash_no_logconfig():
+    """capture_output with errorlog '-' and no log config captures nothing."""
+    result = _run_capture_child("cfg.set('errorlog', '-')")
+    assert 'STDOUT-MARKER' in result.stdout
+    assert 'STDERR-MARKER' in result.stderr
+    assert 'LOGGER-MARKER' in result.stderr
+
+
+def test_capture_output_logconfig_dict_console_only():
+    """A console-only log config warns that output will not be captured."""
+    config = {
+        'version': 1,
+        'disable_existing_loggers': False,
+        'formatters': {'fmt': {'format': '%(message)s'}},
+        'handlers': {
+            'console': {
+                'class': 'logging.StreamHandler',
+                'stream': 'ext://sys.stderr',
+                'formatter': 'fmt',
+            },
+        },
+        'loggers': {
+            'gunicorn.error': {
+                'handlers': ['console'],
+                'level': 'INFO',
+                'propagate': False,
+            },
+        },
+    }
+    result = _run_capture_child(f"cfg.set('logconfig_dict', {config!r})")
+    assert 'STDOUT-MARKER' in result.stdout
+    assert 'will not be captured' in result.stderr
+    assert 'LOGGER-MARKER' in result.stderr
